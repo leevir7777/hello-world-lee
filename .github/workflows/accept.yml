@@ -1,0 +1,59 @@
+name: Native macOS release acceptance
+on: workflow_dispatch
+permissions:
+  contents: read
+  actions: read
+jobs:
+  verify:
+    if: github.repository_id == '1504288904' && github.actor == github.repository_owner && github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+            card: RELEASE_QA_ARM64
+            hash: fa492cadb3c5f535adb1e9fb6acdde3e0d57a6fd39acec18a8fb4a840e7d2e5d
+            digest: bab110293c52f287b5df3287df71dadfd4fb73bf60e7a99c67c4cff16ca0ea17
+          - runner: macos-15-intel
+            arch: x64
+            card: RELEASE_QA_X64
+            hash: b664ca97cedc9d75626e0e396320f332c96d85d71d4749d9ba89696457593b3b
+            digest: 7155068acc12b6cb89d5dfb34b859e9845319ad1d2fbd342389cb3e4bcabdde1
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '24.19.0'
+          architecture: ${{ matrix.arch }}
+          package-manager-cache: false
+      - name: Retrieve verified build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download 50620431572 --repo "$GITHUB_REPOSITORY" -n mac-${{ matrix.arch }} -D artifacts
+      - name: Authenticate deployment files
+        env:
+          BUILD_KEY: ${{ secrets.RELEASE_QA_IMAGE }}
+        run: |
+          node ci/seal.cjs open artifacts/image.bin release.dmg image-${{ matrix.arch }}
+          node ci/seal.cjs open ci/verify.bin smoke100.cjs test
+          echo "${{ matrix.hash }}  release.dmg" | shasum -a 256 -c -
+      - name: Verify signed app and extract shipped modules
+        run: |
+          mkdir "$RUNNER_TEMP/mounted"
+          hdiutil attach -readonly -nobrowse -mountpoint "$RUNNER_TEMP/mounted" release.dmg >/dev/null
+          ditto "$RUNNER_TEMP/mounted/"*.app "$RUNNER_TEMP/release.app"
+          hdiutil detach "$RUNNER_TEMP/mounted"
+          codesign --verify --deep --strict "$RUNNER_TEMP/release.app"
+          npm install --ignore-scripts --no-audit --no-fund --no-save @electron/asar@3.4.1
+          node -e "require('@electron/asar').extractAll(process.env.RUNNER_TEMP+'/release.app/Contents/Resources/app.asar','payload')"
+          test "$(node -p "require('./payload/package.json').version")" = "1.0.0"
+      - name: Activate test device and check heartbeat and build admission
+        env:
+          QA_CARD: ${{ secrets[matrix.card] }}
+        run: |
+          node smoke100.cjs payload "${{ matrix.digest }}" 2>"$RUNNER_TEMP/error.log"
